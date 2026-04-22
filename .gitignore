@@ -1,0 +1,7 @@
+.env
+session.session
+session.session-journal
+trades.db
+bot.log
+__pycache__/
+*.pyc
