@@ -11,11 +11,17 @@ DEFAULTS = {
     "amount_mode": "fixed",
     "max_leverage": 20,
     "leverage_mode": "cap",
-    "max_tp": 3,
-    "split_mode": "equal",
+    "max_tp": 4,
+    "split_mode": "front",
     "max_open_trades": 3,
     "cooldown_minutes": 30,
     "usdt_only": True,
+    "max_sl_to_tp1_ratio": 3.0,
+    "max_entry_slippage_frac_of_sl": 0.25,
+    "max_loss_usdt": 15.0,
+    "breakeven_enabled": True,
+    "trailing_sl_enabled": True,
+    "breakeven_offset_pct": 0.05,
 }
 
 

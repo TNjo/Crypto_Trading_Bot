@@ -11,7 +11,7 @@ import sqlite3
 from datetime import datetime
 from typing import Callable, Optional
 
-from settings import DB_PATH
+from settings import DB_PATH, get_settings
 from trader import BinanceTestnetTrader
 
 
@@ -50,16 +50,51 @@ def _load_trade(trade_id: int) -> Optional[dict]:
     }
 
 
-def _save(trade_id: int, orders: dict, pnl: float, status: str) -> None:
+def _save(
+    trade_id: int,
+    orders: dict,
+    pnl: float,
+    status: str,
+    stop_loss: Optional[float] = None,
+) -> None:
     conn = sqlite3.connect(str(DB_PATH))
     try:
         with conn:
-            conn.execute(
-                "UPDATE trades SET orders = ?, pnl = ?, status = ? WHERE id = ?",
-                (json.dumps(orders), pnl, status, trade_id),
-            )
+            if stop_loss is not None:
+                conn.execute(
+                    "UPDATE trades SET orders = ?, pnl = ?, status = ?, "
+                    "stop_loss = ? WHERE id = ?",
+                    (json.dumps(orders), pnl, status, stop_loss, trade_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE trades SET orders = ?, pnl = ?, status = ? WHERE id = ?",
+                    (json.dumps(orders), pnl, status, trade_id),
+                )
     finally:
         conn.close()
+
+
+def _next_sl_after_tp(
+    tps: list[dict], entry: float, is_long: bool, offset_pct: float
+) -> Optional[float]:
+    """Compute the trailed SL price given how many TPs are already hit.
+
+    - 1 TP hit  -> entry (breakeven, with a tiny offset toward profit to cover
+      fees/slippage: above entry for LONG, below for SHORT)
+    - N>=2 TPs hit -> price of TP(N-1), i.e. the one just before the newest hit
+    Returns None if no TP is hit yet.
+    """
+    hit_tps = [t for t in tps if t.get("hit")]
+    n = len(hit_tps)
+    if n == 0:
+        return None
+    if n == 1:
+        offset = entry * max(0.0, offset_pct) / 100.0
+        return entry + offset if is_long else entry - offset
+    prev_tp = hit_tps[-2]
+    price = prev_tp.get("close_price") or prev_tp.get("price")
+    return float(price) if price is not None else None
 
 
 def close_tp(
@@ -107,11 +142,47 @@ def close_tp(
         f"{'+' if portion_pnl >= 0 else ''}${portion_pnl:.2f}",
     )
 
+    new_sl = _compute_trailed_sl(trade, tps, is_long)
+
     status = "tp_hit" if all(t.get("hit") for t in tps) else "open"
     if status == "tp_hit":
         db_log("TRADE", f"All TPs hit — {pair} total ${pnl:+.2f}")
-    _save(trade_id, orders, pnl, status)
+    _save(trade_id, orders, pnl, status, stop_loss=new_sl)
+    if new_sl is not None and new_sl != trade["stop_loss"]:
+        db_log(
+            "TRADE",
+            f"SL trailed on {pair}: {trade['stop_loss']} -> {new_sl}",
+        )
     return _load_trade(trade_id) or {}
+
+
+def _compute_trailed_sl(
+    trade: dict, tps: list[dict], is_long: bool
+) -> Optional[float]:
+    """Return an updated SL price if breakeven/trailing rules apply, else None.
+
+    Guards against regressing the SL in the wrong direction (LONG: SL only
+    moves up; SHORT: SL only moves down). Returns None if no update needed.
+    """
+    s = get_settings()
+    if not s.get("breakeven_enabled", True):
+        return None
+    hit = [t for t in tps if t.get("hit")]
+    if not hit:
+        return None
+    if len(hit) >= 2 and not s.get("trailing_sl_enabled", True):
+        return None
+    offset_pct = float(s.get("breakeven_offset_pct", 0.05) or 0.0)
+    candidate = _next_sl_after_tp(tps, trade["entry"], is_long, offset_pct)
+    if candidate is None:
+        return None
+    current_sl = float(trade["stop_loss"] or 0)
+    if current_sl > 0:
+        if is_long and candidate <= current_sl:
+            return None
+        if not is_long and candidate >= current_sl:
+            return None
+    return float(candidate)
 
 
 def close_all(

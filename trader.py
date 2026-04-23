@@ -140,7 +140,31 @@ class BinanceTestnetTrader:
         exit_side = SIDE_SELL if is_long else SIDE_BUY
 
         current_price = self._current_price(symbol)
-        entry_price = signal.get("entry") or current_price
+        signal_entry = signal.get("entry")
+        entry_price = signal_entry or current_price
+
+        if entry_price <= 0:
+            raise ValueError("Invalid entry price")
+
+        sl_price = signal["stop_loss"]
+        if sl_price is None or sl_price <= 0:
+            raise ValueError("Signal missing stop_loss")
+        sl_dist = abs(entry_price - sl_price)
+        if sl_dist <= 0:
+            raise ValueError("Stop loss equals entry — invalid")
+
+        # Slippage guard: skip if current price already moved against us by a
+        # meaningful fraction of the SL distance. With high leverage a stale
+        # signal can enter within striking distance of its own SL.
+        if signal_entry is not None:
+            slip_frac = float(settings.get("max_entry_slippage_frac_of_sl", 0.25))
+            max_slip = sl_dist * max(0.0, slip_frac)
+            adverse = (current_price - signal_entry) if is_long else (signal_entry - current_price)
+            if adverse > max_slip:
+                raise ValueError(
+                    f"slippage guard: current {current_price} is {adverse:.6g} past signal entry "
+                    f"{signal_entry} ({adverse / sl_dist:.0%} of SL distance, cap {slip_frac:.0%})"
+                )
 
         balance = self.get_balance()
         mode = settings.get("amount_mode", "fixed")
@@ -152,9 +176,17 @@ class BinanceTestnetTrader:
         else:
             usdt = float(settings.get("trade_amount", 50))
 
-        if entry_price <= 0:
-            raise ValueError("Invalid entry price")
         raw_qty = (usdt / entry_price) * leverage
+
+        # Per-trade loss cap: scale qty down so worst-case SL loss stays under
+        # max_loss_usdt. Without this, a signal with a wide SL + high leverage
+        # can lose many multiples of the nominal margin in one go.
+        max_loss = float(settings.get("max_loss_usdt", 0) or 0)
+        if max_loss > 0:
+            cap_qty = max_loss / sl_dist
+            if cap_qty < raw_qty:
+                raw_qty = cap_qty
+
         qty = self._round_step(raw_qty, qty_step)
         if qty <= 0:
             raise ValueError(f"Calculated qty too small: {raw_qty}")
@@ -175,6 +207,20 @@ class BinanceTestnetTrader:
                 continue
             price = self._round_step(price, price_tick)
             tps.append({"label": tp["label"], "price": price, "pct": pct})
+
+        # R:R sanity check: reject trades where the SL is much further from
+        # entry than TP1. These have negative expectancy even with a high
+        # TP1 hit rate — one SL wipes out many TP1 wins.
+        if tps:
+            tp1_dist = abs(entry_price - tps[0]["price"])
+            if tp1_dist > 0:
+                max_ratio = float(settings.get("max_sl_to_tp1_ratio", 0) or 0)
+                ratio = sl_dist / tp1_dist
+                if max_ratio > 0 and ratio > max_ratio:
+                    raise ValueError(
+                        f"R:R guard: SL distance {sl_dist:.6g} is {ratio:.2f}x TP1 distance "
+                        f"{tp1_dist:.6g} (cap {max_ratio:.2f}x)"
+                    )
 
         weights = self._split_weights(len(tps), settings.get("split_mode", "equal"))
         tp_qtys: list[float] = []
@@ -223,7 +269,7 @@ class BinanceTestnetTrader:
         if fill_price <= 0:
             fill_price = current_price
 
-        sl_price = self._round_step(signal["stop_loss"], price_tick)
+        sl_price = self._round_step(sl_price, price_tick)
         for tp, tp_qty in zip(tps, tp_qtys):
             if tp_qty <= 0:
                 continue

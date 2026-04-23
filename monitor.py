@@ -68,11 +68,18 @@ async def _check_trade(
         if not triggered:
             continue
         try:
-            await asyncio.to_thread(
+            updated = await asyncio.to_thread(
                 close_tp, trader, trade["id"], tp["label"], db_log, "auto"
             )
         except Exception as e:
             db_log("ERROR", f"{tp['label']} close failed for {trade['pair']}: {e}")
+            continue
+        # Pick up trailed SL immediately so a reversal on the same tick
+        # doesn't fall through to the original (wide) stop.
+        if updated and updated.get("stop_loss") is not None:
+            trade["stop_loss"] = float(updated["stop_loss"])
+        if updated and updated.get("status") != "open":
+            return
 
     sl_price = float(trade["stop_loss"]) if trade["stop_loss"] else 0.0
     if sl_price <= 0:
